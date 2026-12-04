@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Entry program for the make.fun bounty news-image-20261203 (v4).
+"""news-image-20261203 entry program (v4).
 
-The entry image is the entry.png beside this file: a visual-first front
-page summing up Thursday 3 December 2026 — thirteen drawn scenes, a
-numbers band, a pin map and eighteen sourced briefs. This program checks
-the PNG against the gate's limits (whole file, at most 1 MiB, at most
-1024x1024) and copies it byte-for-byte to /output/entry.png (or to
-$MAKEFUN_OUTPUT_DIR/entry.png outside the grader's container).
-Standard library only; no network; deterministic.
+The picture for this bounty is the entry.png stored next to this file:
+a visual-first front page for Thursday 3 December 2026 with thirteen
+drawn scenes, a numbers band, a pin map and eighteen sourced briefs.
+
+At grading time this program must place that picture at
+/output/entry.png. Before copying, it walks the PNG chunk by chunk,
+verifies every CRC, and confirms the file stays inside the gate's
+limits (at most 1 MiB, at most 1024x1024 pixels). The copy itself is
+byte-for-byte: the judged image is exactly the committed one.
+
+Standard library only. No network access. Fully deterministic.
 """
 
 import os
@@ -16,86 +20,102 @@ import sys
 import zlib
 from pathlib import Path
 
-MAX_BYTES = 1_048_576
-MAX_SIDE = 1024
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SIZE_LIMIT = 1024 * 1024
+SIDE_LIMIT = 1024
+MAGIC = b"\x89PNG\r\n\x1a\n"
+KNOWN_COLOUR_TYPES = {0, 2, 3, 4, 6}
 
 
-def png_facts(data: bytes) -> tuple[int, int]:
-    """Return (width, height) after walking every chunk and checking CRCs."""
-    if len(data) < 8 or data[:8] != PNG_SIGNATURE:
-        raise ValueError("entry.png does not start with the PNG signature")
-    pos = 8
+class PictureError(Exception):
+    """Raised when entry.png is not a well-formed, in-limits PNG."""
+
+
+def read_chunks(blob):
+    """Yield (kind, payload) pairs, verifying each chunk's CRC."""
+    if blob[:8] != MAGIC:
+        raise PictureError("missing PNG signature")
+    cursor = 8
+    while cursor + 8 <= len(blob):
+        (length,) = struct.unpack_from(">I", blob, cursor)
+        kind = blob[cursor + 4 : cursor + 8]
+        start = cursor + 8
+        stop = start + length
+        if stop + 4 > len(blob):
+            raise PictureError("chunk %r runs past end of file" % kind)
+        payload = blob[start:stop]
+        (crc_stored,) = struct.unpack_from(">I", blob, stop)
+        if zlib.crc32(kind + payload) & 0xFFFFFFFF != crc_stored:
+            raise PictureError("chunk %r fails CRC" % kind)
+        yield kind, payload
+        cursor = stop + 4
+        if kind == b"IEND":
+            if cursor != len(blob):
+                raise PictureError("bytes trail after IEND")
+            return
+    raise PictureError("file ends before IEND")
+
+
+def inspect(blob):
+    """Return (width, height) for a valid PNG, else raise PictureError."""
     width = height = None
-    color_type = None
-    seen_plte = False
-    seen_idat = False
-    seen_iend = False
-    while pos + 8 <= len(data):
-        (length,) = struct.unpack(">I", data[pos : pos + 4])
-        kind = data[pos + 4 : pos + 8]
-        end = pos + 8 + length
-        if end + 4 > len(data):
-            raise ValueError(f"chunk {kind!r} overruns the file")
-        payload = data[pos + 8 : end]
-        (stored_crc,) = struct.unpack(">I", data[end : end + 4])
-        if zlib.crc32(kind + payload) & 0xFFFFFFFF != stored_crc:
-            raise ValueError(f"chunk {kind!r} fails its CRC check")
+    colour_type = None
+    palette_seen = False
+    image_data_seen = False
+    for kind, payload in read_chunks(blob):
         if kind == b"IHDR":
-            if length != 13:
-                raise ValueError("IHDR chunk has the wrong length")
-            width, height = struct.unpack(">II", payload[:8])
-            color_type = payload[9]
-            if color_type not in (0, 2, 3, 4, 6):
-                raise ValueError(f"IHDR colour type {color_type} is not a PNG colour type")
+            if len(payload) != 13:
+                raise PictureError("IHDR must be 13 bytes")
+            width, height = struct.unpack_from(">II", payload, 0)
+            colour_type = payload[9]
+            if colour_type not in KNOWN_COLOUR_TYPES:
+                raise PictureError("unknown colour type %d" % colour_type)
         elif kind == b"PLTE":
-            seen_plte = True
+            palette_seen = True
         elif kind == b"IDAT":
-            if color_type == 3 and not seen_plte:
-                raise ValueError("palette image reaches IDAT before any PLTE chunk")
-            seen_idat = True
-        elif kind == b"IEND":
-            seen_iend = True
-            pos = end + 4
-            break
-        pos = end + 4
-    if width is None or height is None:
-        raise ValueError("entry.png has no IHDR chunk")
-    if not seen_idat:
-        raise ValueError("entry.png has no IDAT chunk (no picture data)")
-    if not seen_iend:
-        raise ValueError("entry.png has no IEND chunk")
-    if pos != len(data):
-        raise ValueError("entry.png has trailing bytes after IEND")
+            if colour_type == 3 and not palette_seen:
+                raise PictureError("indexed image without PLTE")
+            image_data_seen = True
+    if width is None:
+        raise PictureError("no IHDR chunk")
+    if not image_data_seen:
+        raise PictureError("no IDAT chunk")
     return width, height
 
 
-def main() -> int:
-    here = Path(__file__).resolve().parent
-    source = here / "entry.png"
-    data = source.read_bytes()
+def gate_problems(blob):
+    """Collect every reason the gate would refuse this picture."""
     problems = []
-    if len(data) > MAX_BYTES:
-        problems.append(f"entry.png is {len(data)} bytes (max {MAX_BYTES})")
+    if len(blob) == 0:
+        problems.append("file is empty")
+        return problems, 0, 0
+    if len(blob) > SIZE_LIMIT:
+        problems.append("file is %d bytes, limit %d" % (len(blob), SIZE_LIMIT))
     try:
-        width, height = png_facts(data)
-        if width > MAX_SIDE or height > MAX_SIDE:
-            problems.append(f"entry.png is {width}x{height} pixels (max {MAX_SIDE}x{MAX_SIDE})")
-        if width < 1 or height < 1:
-            problems.append(f"entry.png is {width}x{height} pixels (min 1x1)")
-    except ValueError as exc:
-        problems.append(str(exc))
-        width = height = 0
+        width, height = inspect(blob)
+    except PictureError as err:
+        problems.append(str(err))
+        return problems, 0, 0
+    if not (1 <= width <= SIDE_LIMIT and 1 <= height <= SIDE_LIMIT):
+        problems.append("size %dx%d outside 1..%d" % (width, height, SIDE_LIMIT))
+    return problems, width, height
+
+
+def main():
+    folder = Path(__file__).resolve().parent
+    blob = (folder / "entry.png").read_bytes()
+    problems, width, height = gate_problems(blob)
     out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    target.write_bytes(data)
+    destination = out_dir / "entry.png"
+    destination.write_bytes(blob)
     if problems:
-        print(f"main.py: copied entry.png ({len(data)} bytes) but the gate refuses it:", file=sys.stderr)
+        sys.stderr.write("entry.png copied but the gate refuses it:\n")
         for problem in problems:
-            print(f"  picture: {problem}", file=sys.stderr)
+            sys.stderr.write("  picture: %s\n" % problem)
         return 1
-    print(f"main.py: wrote {target} ({len(data)} bytes, {width}x{height} pixels)")
+    sys.stdout.write(
+        "wrote %s (%d bytes, %dx%d)\n" % (destination, len(blob), width, height)
+    )
     return 0
 
 
