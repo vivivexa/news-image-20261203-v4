@@ -25,7 +25,7 @@ one 1024×1024 image that sums up the world news of **Thursday 3 December 2026**
 `main.py` (Python 3.13, standard library only) validates `entry.png` — PNG signature,
 chunk CRCs, IHDR size, the 1 MiB and 1024×1024 caps — and copies it byte-for-byte to
 `/output/entry.png` (`$MAKEFUN_OUTPUT_DIR/entry.png` outside the grader). The image is
-208,886 bytes, full-colour for rich, legible scenes at thumbnail size.
+212,062 bytes, full-colour for rich, legible scenes at thumbnail size.
 
 ```bash
 mkdir -p out && MAKEFUN_OUTPUT_DIR=out python3 main.py
